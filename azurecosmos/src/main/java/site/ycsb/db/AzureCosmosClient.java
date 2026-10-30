@@ -21,11 +21,14 @@ import com.azure.cosmos.CosmosClient;
 import com.azure.cosmos.CosmosClientBuilder;
 import com.azure.cosmos.CosmosContainer;
 import com.azure.cosmos.CosmosDatabase;
+import com.azure.cosmos.CosmosDiagnostics;
 import com.azure.cosmos.CosmosException;
 import com.azure.cosmos.DirectConnectionConfig;
 import com.azure.cosmos.GatewayConnectionConfig;
 import com.azure.cosmos.ThrottlingRetryOptions;
 import com.azure.cosmos.implementation.apachecommons.lang.StringUtils;
+import com.azure.cosmos.models.CosmosContainerProperties;
+import com.azure.cosmos.models.CosmosDatabaseProperties;
 import com.azure.cosmos.models.CosmosItemRequestOptions;
 import com.azure.cosmos.models.CosmosItemResponse;
 import com.azure.cosmos.models.CosmosPatchOperations;
@@ -35,6 +38,7 @@ import com.azure.cosmos.models.PartitionKey;
 import com.azure.cosmos.models.SqlParameter;
 import com.azure.cosmos.models.SqlQuerySpec;
 import com.azure.cosmos.util.CosmosPagedIterable;
+import com.azure.identity.ManagedIdentityCredentialBuilder;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -54,6 +58,7 @@ import site.ycsb.DBException;
 import site.ycsb.Status;
 import site.ycsb.StringByteIterator;
 
+import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -65,6 +70,7 @@ import java.util.Map.Entry;
 import java.util.Set;
 import java.util.Vector;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -87,6 +93,7 @@ public class AzureCosmosClient extends DB {
   private static final int DEFAULT_DIAGNOSTICS_LATENCY_THRESHOLD_IN_MS = -1;
   private static final boolean DEFAULT_INCLUDE_EXCEPTION_STACK_IN_LOG = false;
   private static final String DEFAULT_USER_AGENT = "azurecosmos-ycsb";
+  private static final int DEFAULT_METADATA_PERCENTAGE = 100;
 
   private static final Logger LOGGER = LoggerFactory.getLogger(AzureCosmosClient.class);
   private static final Marker CREATE_DIAGNOSTIC = MarkerFactory.getMarker("CREATE_DIAGNOSTIC");
@@ -99,6 +106,33 @@ public class AzureCosmosClient extends DB {
   private static final Marker PATCH_EXCEPTION = MarkerFactory.getMarker("PATCH_EXCEPTION");
   private static final Marker DELETE_EXCEPTION = MarkerFactory.getMarker("DELETE_EXCEPTION");
   private static final Marker QUERY_EXCEPTION = MarkerFactory.getMarker("QUERY_EXCEPTION");
+  private static final Marker METADATA_DIAGNOSTIC = MarkerFactory.getMarker("METADATA_DIAGNOSTIC");
+  private static final Marker METADATA_EXCEPTION = MarkerFactory.getMarker("METADATA_EXCEPTION");
+
+  /**
+   * Metadata operation executed by {@link #read} instead of a point read
+   * (azurecosmos.metadataOperation).
+   */
+  private enum MetadataOperation {
+    NONE, LIST_DATABASES, LIST_CONTAINERS, MIXED;
+
+    static MetadataOperation parse(String value) {
+      if (value == null || value.trim().isEmpty() || "none".equalsIgnoreCase(value.trim())) {
+        return NONE;
+      }
+      switch (value.trim().toLowerCase()) {
+      case "listdatabases":
+        return LIST_DATABASES;
+      case "listcontainers":
+        return LIST_CONTAINERS;
+      case "mixed":
+        return MIXED;
+      default:
+        throw new IllegalArgumentException("Invalid azurecosmos.metadataOperation '" + value
+            + "'. Use none, listDatabases, listContainers or mixed.");
+      }
+    }
+  }
 
 
   /**
@@ -118,8 +152,14 @@ public class AzureCosmosClient extends DB {
   private static boolean includeExceptionStackInLog;
   private static Map<String, CosmosContainer> containerCache;
   private static String userAgent;
-  
+  private static MetadataOperation metadataOperation = MetadataOperation.NONE;
+  private static int metadataPercentage;
+
   private static AzureMonitorMeterRegistry azureMonitorMeterRegistry;
+
+  private static Counter metadataSuccessCounter;
+  private static Counter metadataFailureCounter;
+  private static Timer metadataSuccessLatencyTimer;
 
   private static Counter readSuccessCounter;
   private static Counter readFailureCounter;
@@ -146,6 +186,7 @@ public class AzureCosmosClient extends DB {
         return;
       }
       try {
+        initMetadataOperation();
         initAzureCosmosClient();
       } catch (Exception e) {
         throw new DBException(e);
@@ -153,12 +194,28 @@ public class AzureCosmosClient extends DB {
     }
   }
 
+  private void initMetadataOperation() {
+    AzureCosmosClient.metadataOperation = MetadataOperation.parse(
+        this.getStringProperty("azurecosmos.metadataOperation", "none"));
+    int percentage = this.getIntProperty("azurecosmos.metadataPercentage", DEFAULT_METADATA_PERCENTAGE);
+    AzureCosmosClient.metadataPercentage = Math.max(0, Math.min(100, percentage));
+    if (AzureCosmosClient.metadataOperation != MetadataOperation.NONE) {
+      LOGGER.info("Metadata operation {} replaces {}% of read operations", AzureCosmosClient.metadataOperation,
+          AzureCosmosClient.metadataPercentage);
+    }
+  }
+
   private void initAzureCosmosClient() throws DBException {
 
-    // Connection properties
+    // Connection properties. The primary key is optional when an AAD option is configured.
     String primaryKey = this.getStringProperty("azurecosmos.primaryKey", null);
-    if (primaryKey == null || primaryKey.isEmpty()) {
-      throw new DBException("Missing primary key required to connect to the database.");
+    String aadTokenFile = this.getStringProperty("azurecosmos.aadTokenFile", null);
+    String aadTokenMode = this.getStringProperty("azurecosmos.aadTokenMode", "single");
+    String managedIdentityClientId = this.getStringProperty("azurecosmos.managedIdentityClientId", null);
+    if (StringUtils.isEmpty(aadTokenFile) && StringUtils.isEmpty(managedIdentityClientId)
+        && StringUtils.isEmpty(primaryKey)) {
+      throw new DBException("Missing primary key, aadTokenFile or managedIdentityClientId required to connect to the "
+          + "database.");
     }
 
     String uri = this.getStringProperty("azurecosmos.uri", null);
@@ -243,8 +300,9 @@ public class AzureCosmosClient extends DB {
           AzureCosmosClient.maxDegreeOfParallelism, AzureCosmosClient.maxBufferedItemCount,
           AzureCosmosClient.preferredPageSize);
 
-      CosmosClientBuilder builder = new CosmosClientBuilder().endpoint(uri).key(primaryKey)
+      CosmosClientBuilder builder = new CosmosClientBuilder().endpoint(uri)
           .throttlingRetryOptions(retryOptions).consistencyLevel(consistencyLevel).userAgentSuffix(userAgent);
+      builder = this.applyAuthentication(builder, primaryKey, aadTokenFile, aadTokenMode, managedIdentityClientId);
 
       if (useGateway) {
         builder = builder.gatewayMode(gatewayConnectionConfig);
@@ -263,6 +321,8 @@ public class AzureCosmosClient extends DB {
         e = null;
       }
       throw new DBException("Illegal argument passed in. Check the format of your parameters.", e);
+    } catch (IOException e) {
+      throw new DBException("Failed to read the file configured in azurecosmos.aadTokenFile.", e);
     }
 
     AzureCosmosClient.containerCache = new ConcurrentHashMap<>();
@@ -284,6 +344,24 @@ public class AzureCosmosClient extends DB {
       this.azureMonitorMeterRegistry = this.azureMonitorMeterRegistry(appInsightConnectionString);
       registerMeter();
     }
+  }
+
+  /**
+   * Authentication precedence: AAD token file, then user assigned managed identity, then account key.
+   */
+  private CosmosClientBuilder applyAuthentication(CosmosClientBuilder builder, String primaryKey,
+      String aadTokenFile, String aadTokenMode, String managedIdentityClientId) throws IOException {
+    if (StringUtils.isNotEmpty(aadTokenFile)) {
+      FileTokenCredential fileTokenCredential = new FileTokenCredential(aadTokenFile, aadTokenMode);
+      LOGGER.info("Using AAD tokens from file, tokenCount={}, mode={}", fileTokenCredential.getTokenCount(),
+          fileTokenCredential.getMode());
+      return builder.credential(fileTokenCredential);
+    }
+    if (StringUtils.isNotEmpty(managedIdentityClientId)) {
+      LOGGER.info("Using user assigned managed identity {}", managedIdentityClientId);
+      return builder.credential(new ManagedIdentityCredentialBuilder().clientId(managedIdentityClientId).build());
+    }
+    return builder.key(primaryKey);
   }
 
   private String getStringProperty(String propertyName, String defaultValue) {
@@ -356,6 +434,10 @@ public class AzureCosmosClient extends DB {
    */
   @Override
   public Status read(String table, String key, Set<String> fields, Map<String, ByteIterator> result) {
+    if (this.shouldExecuteMetadataOperation()) {
+      return this.executeMetadataOperation();
+    }
+
     try {
       long st = System.nanoTime();
       CosmosContainer container = AzureCosmosClient.containerCache.get(table);
@@ -630,6 +712,67 @@ public class AzureCosmosClient extends DB {
     return Status.ERROR;
   }
 
+  private boolean shouldExecuteMetadataOperation() {
+    if (AzureCosmosClient.metadataOperation == MetadataOperation.NONE) {
+      return false;
+    }
+    int percentage = AzureCosmosClient.metadataPercentage;
+    return percentage >= 100 || ThreadLocalRandom.current().nextInt(100) < percentage;
+  }
+
+  /**
+   * Lists all databases or all containers of the configured database and iterates every page.
+   * Metadata requests are small but carry the full Authorization header like any other request.
+   */
+  private Status executeMetadataOperation() {
+    MetadataOperation operation = AzureCosmosClient.metadataOperation;
+    if (operation == MetadataOperation.MIXED) {
+      operation = ThreadLocalRandom.current().nextBoolean()
+          ? MetadataOperation.LIST_DATABASES : MetadataOperation.LIST_CONTAINERS;
+    }
+
+    try {
+      long st = System.nanoTime();
+      if (operation == MetadataOperation.LIST_DATABASES) {
+        for (FeedResponse<CosmosDatabaseProperties> page : AzureCosmosClient.client.readAllDatabases()
+            .iterableByPage()) {
+          this.logSlowMetadataDiagnostics(page.getCosmosDiagnostics());
+        }
+      } else {
+        for (FeedResponse<CosmosContainerProperties> page : AzureCosmosClient.database.readAllContainers()
+            .iterableByPage()) {
+          this.logSlowMetadataDiagnostics(page.getCosmosDiagnostics());
+        }
+      }
+
+      if (metadataSuccessLatencyTimer != null) {
+        long en = System.nanoTime();
+        long latency = (en - st) / 1000;
+        metadataSuccessLatencyTimer.record(latency, TimeUnit.MICROSECONDS);
+        metadataSuccessCounter.increment();
+      }
+      return Status.OK;
+    } catch (CosmosException e) {
+      int statusCode = e.getStatusCode();
+      if (!AzureCosmosClient.includeExceptionStackInLog) {
+        e = null;
+      }
+      LOGGER.error(METADATA_EXCEPTION, "Failed to execute metadata operation {} in database {} statusCode {}",
+          operation, AzureCosmosClient.databaseName, statusCode, e);
+      if (metadataFailureCounter != null) {
+        metadataFailureCounter.increment();
+      }
+      return Status.ERROR;
+    }
+  }
+
+  private void logSlowMetadataDiagnostics(CosmosDiagnostics diagnostics) {
+    if (diagnosticsLatencyThresholdInMS > 0 && diagnostics != null &&
+        diagnostics.getDuration().compareTo(Duration.ofMillis(diagnosticsLatencyThresholdInMS)) > 0) {
+      LOGGER.warn(METADATA_DIAGNOSTIC, diagnostics.toString());
+    }
+  }
+
   private String createSelectTop(Set<String> fields, int top) {
     if (fields == null) {
       return "SELECT TOP " + top + " * ";
@@ -678,6 +821,15 @@ public class AzureCosmosClient extends DB {
   }
 
   private void registerMeter() {
+    if (AzureCosmosClient.metadataOperation != MetadataOperation.NONE) {
+      metadataSuccessCounter = this.azureMonitorMeterRegistry.counter("Metadata Successful Operations");
+      metadataFailureCounter = this.azureMonitorMeterRegistry.counter("Metadata Unsuccessful Operations");
+      metadataSuccessLatencyTimer = Timer.builder("Metadata Successful Latency")
+          .publishPercentiles(0.5, 0.95, 0.99, 0.999, 0.9999)
+          .publishPercentileHistogram()
+          .register(this.azureMonitorMeterRegistry);
+    }
+
     if (this.getDoubleProperty("readproportion", 0) > 0) {
       readSuccessCounter = this.azureMonitorMeterRegistry.counter("Read Successful Operations");
       readFailureCounter = this.azureMonitorMeterRegistry.counter("Read Unsuccessful Operations");
